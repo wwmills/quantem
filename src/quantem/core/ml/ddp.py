@@ -38,8 +38,16 @@ class DDPMixin:
             self.global_rank = 0
             self.local_rank = 0
 
-            if torch.cuda.is_available():
-                device = torch.device("cuda:0" if device is None else device)
+            # Honor "cpu" and indexed devices; a bare "cuda" or None takes the current device.
+            requested = torch.device(device) if device is not None else None
+
+            if requested is not None and requested.type != "cuda":
+                device = requested
+            elif torch.cuda.is_available():
+                if requested is not None and requested.index is not None:
+                    device = requested
+                else:
+                    device = torch.device("cuda", torch.cuda.current_device())
                 torch.cuda.set_device(device.index)
             else:
                 device = torch.device("cpu")

@@ -506,7 +506,7 @@ class ObjectINR(ObjectConstraints, DDPMixin):
         )
 
         obj_model.setup_distributed(device=device)
-        obj_model.to(device)
+        obj_model.to(obj_model.device)
         return obj_model
 
     # --- Properties ---
@@ -921,7 +921,7 @@ class ObjectTensorDecomp(ObjectINR):
         )
 
         obj_model.setup_distributed(device=device)
-        obj_model.to(device)
+        obj_model.to(obj_model.device)
         return obj_model
 
     # --- Constraints ---

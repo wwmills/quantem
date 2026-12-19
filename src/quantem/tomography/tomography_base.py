@@ -58,7 +58,8 @@ class TomographyBase(AutoSerialize, RNGMixin, DDPMixin):
                 print("Setting up DDP for obj_model")
 
         self.dset = dset
-        self.dset.to(device)
+        # The resolved per-rank device; `device` may be a bare "cuda".
+        self.dset.to(self.device)
 
     # --- Properties ---
     @property
