@@ -87,6 +87,9 @@ class Tomography(TomographyOpt, TomographyBase):
         reset_dset: DatasetModelType | None = None,
         show_metrics: bool = False,
         use_bfloat16: bool = True,
+        gt_volume: torch.Tensor | np.ndarray | None = None,
+        gt_defocus: torch.Tensor | np.ndarray | None = None,
+        gt_stig: tuple[float, float] | None = None,
     ):
         """
         This function should be able to handle both AD and INR-based tomography reconstruction methods.
@@ -245,7 +248,11 @@ class Tomography(TomographyOpt, TomographyBase):
                 batch_loss.backward()
                 # Clip gradients
                 torch.nn.utils.clip_grad_norm_(self.obj_model.model.parameters(), max_norm=1.0)
+                for tensor in getattr(self.dset, "learned_defocus_tensors", list)():
+                    torch.nn.utils.clip_grad_norm_(tensor, max_norm=1.0)
                 self.step_optimizers()
+                if hasattr(self.dset, "clamp_defocus_"):
+                    self.dset.clamp_defocus_(2.0)
                 total_loss += batch_loss.detach()
                 consistency_loss += batch_consistency_loss.detach()
 
@@ -344,7 +351,10 @@ class Tomography(TomographyOpt, TomographyBase):
                             pred_volume=pred_full,
                             dataset_model=self.dset,
                             iter=self.num_epochs,
+                            gt_z_focus=gt_defocus,
                         )
+                        if gt_volume is not None:
+                            self.logger.log_ssim(pred_full, gt_volume, self.num_epochs)
                     pbar.set_description(
                         f"Reconstruction | Loss: {total_loss:.5e}, Consistency Loss: {consistency_loss:.5e}, Soft Constraint Loss: {epoch_soft_constraint_loss:.5e} | Images Logged"
                     )
@@ -358,6 +368,9 @@ class Tomography(TomographyOpt, TomographyBase):
                         learning_rates=self.get_current_lrs(),
                         num_samples_per_ray=curr_num_samples_per_ray,
                         val_loss=avg_val_loss if self.val_dataloader is not None else None,
+                        stig_2=getattr(self.dset, "stig_2_params", None),
+                        convergence_angle=getattr(self.dset, "convergence_angle", None),
+                        gt_stig=gt_stig,
                     )
 
                 self.logger.flush()

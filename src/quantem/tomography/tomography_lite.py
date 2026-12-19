@@ -100,6 +100,8 @@ class TomographyLiteINR(Tomography):
         obj_constraints: ObjConstraintsType | dict | None = None,
         dset_constraints: DatasetConstraintsType | dict | None = None,
         show_metrics: bool = False,
+        gt_volume: torch.Tensor | np.ndarray | None = None,
+        gt_defocus: torch.Tensor | np.ndarray | None = None,
     ):
         if self.num_epochs == 0:
             opt_params = {
@@ -141,6 +143,8 @@ class TomographyLiteINR(Tomography):
             obj_constraints=obj_constraints,
             dset_constraints=dset_constraints,
             show_metrics=show_metrics,
+            gt_volume=gt_volume,
+            gt_defocus=gt_defocus,
         )
 
 

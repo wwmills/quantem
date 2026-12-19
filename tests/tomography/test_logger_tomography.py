@@ -54,6 +54,7 @@ def test_log_epoch_and_iter_write_scalars(tmp_path):
             learning_rates={"object": 1e-3, "pose": 1e-2},
             num_samples_per_ray=16,
             val_loss=0.4,
+            stig_2=torch.tensor([1.5, -2.0]),
         )
         # val_loss defaults to None -> the val branch must be skipped without error.
         logger.log_iter(
@@ -76,6 +77,8 @@ def test_log_epoch_and_iter_write_scalars(tmp_path):
         assert scalars("learning_rate/pose") == pytest.approx({2: 1e-2})
         assert scalars("num_samples_per_ray") == pytest.approx({2: 16, 3: 8})
         assert scalars("loss/val") == pytest.approx({2: 0.4})
+        assert scalars("astigmatism/A1x") == pytest.approx({2: 1.5})
+        assert scalars("astigmatism/A1y") == pytest.approx({2: -2.0})
     finally:
         logger.close()
 
@@ -98,5 +101,38 @@ def test_log_iter_images(tmp_path):
         images = set(_read_events(logger).Tags()["images"])
         expected = {f"volume/sum_{axis}_{c}" for axis in "zyx" for c in range(2)}
         assert images == expected | {"z1_z3_angles", "shifts"}
+    finally:
+        logger.close()
+
+
+def test_log_focus_and_ssim(tmp_path):
+    logger = _make_logger(tmp_path)
+    n_tilts = 5
+    dataset_model = SimpleNamespace(
+        z1_params=torch.zeros(n_tilts),
+        z3_params=torch.zeros(n_tilts),
+        shifts_params=torch.zeros(n_tilts, 2),
+        z_focus_params=torch.linspace(-0.2, 0.2, n_tilts),
+        defocus_model="fixed_offsets",
+        defocus_scale=torch.tensor([0.9]),
+    )
+    vol = np.random.default_rng(0).random((1, 8, 8, 8)).astype(np.float32)
+    try:
+        logger.log_iter_images(
+            pred_volume=vol,
+            dataset_model=dataset_model,
+            iter=1,
+            gt_z_focus=torch.zeros(n_tilts),
+        )
+        logger.log_ssim(vol, vol[0], iter=1)
+        events = _read_events(logger)
+
+        def scalar(tag):
+            return events.Scalars(tag)[0].value
+
+        assert scalar("z_focus/offset_scale") == pytest.approx(0.9)
+        assert scalar("z_focus/mse_to_gt") == pytest.approx(0.02)
+        assert scalar("metrics/ssim") == pytest.approx(1.0)
+        assert "z_focus" in events.Tags()["images"]
     finally:
         logger.close()

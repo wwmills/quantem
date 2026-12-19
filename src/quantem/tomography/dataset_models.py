@@ -1,7 +1,9 @@
+import warnings
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 from numpy.typing import NDArray
@@ -12,6 +14,8 @@ from quantem.core.io.serialize import AutoSerialize
 from quantem.core.ml.constraints import BaseConstraints, Constraints
 from quantem.core.ml.optimizer_mixin import OptimizerMixin
 from quantem.tomography.utils import tv_loss_1d
+
+DEFOCUS_MODELS = ("per_image", "fixed_offsets")
 
 # --- Constraints ---
 
@@ -757,4 +761,383 @@ class TomographyINRPretrainDataset(Dataset):
         return {"coords": self.coords[idx], "target": self.targets[idx]}
 
 
-DatasetModelType = TomographyINRDataset | TomographyPixDataset
+def clever_k_positions(num_rays: int, k_max: float, rays_per_ring: int = 6) -> np.ndarray:
+    """
+    k-space positions (1/A) of a center ray plus rings of 6, 12, ... rays inside the
+    aperture k_max. Ring radii balance the aperture area per ray, and each ring is rotated
+    to maximize its spacing from the rays inside it. Rings are kept whole, so the count is
+    rounded up to 1, 7, 19, 37, ...
+    """
+    if num_rays <= 1:
+        return np.zeros((1, 2))
+    a = b = rays_per_ring / 2
+    num_rings = max(1, int(np.ceil((-b + np.sqrt(b**2 - 4 * a * (1 - num_rays))) / (2 * a))))
+    total = 1 + rays_per_ring * num_rings * (num_rings + 1) / 2
+    first = k_max * 2 * np.sqrt(np.pi / (total * rays_per_ring * np.tan(np.pi / rays_per_ring)))
+    ring_idx = np.arange(1, num_rings + 1)
+    if num_rings < 2:
+        radii = k_max * 2 * (ring_idx / (2 * num_rings + 1)) + (
+            first - k_max * 2 / (2 * num_rings + 1)
+        )
+    else:
+        outer = k_max * np.sqrt(1.0 - (num_rings * rays_per_ring) / total)
+        slope = (outer - first) / (num_rings - 1.5)
+        radii = slope * ring_idx + (first - slope)
+
+    k = np.zeros((1, 2))
+    for ring, radius in enumerate(radii):
+        n = (ring + 1) * rays_per_ring
+        phi = 2 * np.pi / n
+        dphi = _max_spacing_offset(radius, n, k) if len(k) > 1 else 0.0
+        angles = phi * np.arange(n) + dphi
+        k = np.vstack([k, np.column_stack((radius * np.cos(angles), radius * np.sin(angles)))])
+    return k
+
+
+def _max_spacing_offset(radius: float, n: int, existing_k: np.ndarray, samples: int = 720):
+    """Rotation of a ring of n rays that maximizes the smallest distance to existing_k."""
+    phi = 2 * np.pi / n
+    best, best_min, best_mean = 0.0, -np.inf, -np.inf
+    for dphi in np.linspace(0.0, phi, samples, endpoint=False):
+        angles = phi * np.arange(n) + dphi
+        ring = np.column_stack((radius * np.cos(angles), radius * np.sin(angles)))
+        nearest = np.min(np.sum((ring[:, None] - existing_k[None]) ** 2, axis=2), axis=1)
+        min_d, mean_d = np.min(nearest), np.mean(nearest)
+        if min_d > best_min or (np.isclose(min_d, best_min) and mean_d > best_mean):
+            best, best_min, best_mean = dphi, min_d, mean_d
+    return best
+
+
+class TomographyFocalINRDataset(TomographyINRDataset):
+    """
+    Dataset class for INR-based tomography of focal series taken with a convergent probe.
+    Inherits from TomographyINRDataset.
+
+    Each pixel is modeled by num_rays straight sub-rays that cross at the focus of its
+    projection. Each sub-ray is clipped to the [-1, 1]^3 box and sampled every ray_ds, and
+    the pixel value is the mean of the sub-ray line integrals.
+
+    Focus values are in normalized units: 1 is half the extent of the volume along z.
+    defocus_model="per_image" gives every projection its own focus. "fixed_offsets" groups
+    the projections into focal series (one per tilt angle, or focal_groups) and uses
+        z_focus = base[group] + scale * offset
+    where offset is each image's defocus_init minus its series mean and stays fixed.
+    learn_defocus learns the focus (per image, or base per series) and learn_defocus_scale
+    learns the single scale shared by all series. learn_convergence learns the convergence
+    semi-angle, which scales the ray cone.
+    """
+
+    def __init__(
+        self,
+        tilt_stack: Dataset3d | NDArray | torch.Tensor,
+        tilt_angles: NDArray | torch.Tensor,
+        convergence_angle: float,
+        num_rays: int = 7,
+        wavelength_ang: float = 0.0197,
+        voxel_size_ang: float = 1.0,
+        ray_ds: float | None = None,
+        stig_2: tuple[float, float] = (0.0, 0.0),
+        defocus_init: NDArray | torch.Tensor | None = None,
+        defocus_model: str = "per_image",
+        focal_groups: NDArray | torch.Tensor | None = None,
+        learn_shift: bool = False,
+        learn_tilt_axis: bool = False,
+        learn_defocus: bool = False,
+        learn_defocus_scale: bool = False,
+        learn_astigmatism: bool = False,
+        learn_convergence: bool = False,
+        norm_quantile: bool = False,
+        _token: object | None = None,
+    ):
+        if defocus_model not in DEFOCUS_MODELS:
+            raise ValueError(
+                f"defocus_model must be one of {DEFOCUS_MODELS}, got {defocus_model!r}"
+            )
+        if defocus_model == "fixed_offsets" and defocus_init is None:
+            raise ValueError("defocus_model='fixed_offsets' needs defocus_init")
+        if learn_defocus_scale and defocus_model != "fixed_offsets":
+            raise ValueError("learn_defocus_scale needs defocus_model='fixed_offsets'")
+        super().__init__(
+            tilt_stack,
+            tilt_angles,
+            learn_shift,
+            learn_tilt_axis,
+            norm_quantile=norm_quantile,
+            _token=_token,
+        )
+        self.wavelength_ang = float(wavelength_ang)
+        self.voxel_size_ang = float(voxel_size_ang)
+        self.ray_ds = ray_ds
+        self.defocus_model = defocus_model
+        self.learn_defocus = learn_defocus
+        self.learn_defocus_scale = learn_defocus_scale
+        self.learn_astigmatism = learn_astigmatism
+        self.learn_convergence = learn_convergence
+        self._ray_meta: dict[str, torch.Tensor] | None = None
+
+        k = clever_k_positions(num_rays, float(convergence_angle) / self.wavelength_ang)
+        if len(k) != num_rays:
+            warnings.warn(f"num_rays={num_rays} rounded up to {len(k)} to keep rings whole")
+        self.num_rays = len(k)
+        self.register_buffer("_k_positions", torch.from_numpy(k).float())
+
+        n_proj = self.tilt_angles.shape[0]
+        if defocus_init is None:
+            z_focus = torch.zeros(n_proj)
+        else:
+            z_focus = torch.as_tensor(defocus_init, dtype=torch.float32).reshape(-1).clone()
+            if z_focus.shape[0] != n_proj:
+                raise ValueError(
+                    f"defocus_init has {z_focus.shape[0]} values for {n_proj} projections"
+                )
+        if defocus_model == "per_image":
+            self._register("_z_focus_params", z_focus, learn_defocus)
+        else:
+            self._init_fixed_offsets(z_focus, focal_groups)
+        self._register(
+            "_stig_2_params", torch.tensor(stig_2, dtype=torch.float32), learn_astigmatism
+        )
+        # The k-positions are built for the initial angle; the learned one rescales them.
+        alpha = torch.tensor([convergence_angle], dtype=torch.float32)
+        self.register_buffer("_convergence_init", alpha.clone())
+        self._register("_convergence_params", alpha, learn_convergence)
+
+    @classmethod
+    def from_data(cls, tilt_stack, tilt_angles, convergence_angle: float, **kwargs):
+        return cls(tilt_stack, tilt_angles, convergence_angle, _token=cls._token, **kwargs)
+
+    def _register(self, name: str, value: torch.Tensor, learn: bool) -> None:
+        if learn:
+            setattr(self, name, nn.Parameter(value))
+        else:
+            self.register_buffer(name, value)
+
+    def _init_fixed_offsets(self, z_focus: torch.Tensor, focal_groups) -> None:
+        if focal_groups is None:
+            key = torch.round(torch.as_tensor(self.tilt_angles, dtype=torch.float64) * 1e4)
+        else:
+            key = torch.as_tensor(focal_groups).reshape(-1)
+            if key.shape[0] != z_focus.shape[0]:
+                raise ValueError(
+                    f"focal_groups has {key.shape[0]} values for {z_focus.shape[0]} projections"
+                )
+        _, group = torch.unique(key.cpu(), return_inverse=True)
+        n_groups = int(group.max()) + 1
+        counts = torch.bincount(group, minlength=n_groups).to(torch.float32)
+        base = torch.zeros(n_groups).index_add_(0, group, z_focus) / counts
+        self.register_buffer("_defocus_group", group.to(torch.long))
+        self.register_buffer("_defocus_offset", z_focus - base[group])
+        self._register("_defocus_base_params", base, self.learn_defocus)
+        self._register("_defocus_scale_params", torch.ones(1), self.learn_defocus_scale)
+
+    # --- Properties ---
+    @property
+    def _focus_param(self) -> torch.Tensor:
+        """The focus tensor learn_defocus applies to: per image, or per series base."""
+        if self.defocus_model == "per_image":
+            return self._z_focus_params
+        return self._defocus_base_params
+
+    @property
+    def z_focus_params(self) -> torch.Tensor:
+        """Focus of every projection, carrying gradients only for the learned parts."""
+        focus = self._focus_param if self.learn_defocus else self._focus_param.detach()
+        if self.defocus_model == "per_image":
+            return focus
+        scale = self._defocus_scale_params
+        scale = scale if self.learn_defocus_scale else scale.detach()
+        return focus[self._defocus_group] + scale * self._defocus_offset
+
+    @property
+    def defocus_base(self) -> torch.Tensor:
+        return self._defocus_base_params
+
+    @property
+    def defocus_scale(self) -> torch.Tensor:
+        return self._defocus_scale_params
+
+    @property
+    def convergence_angle(self) -> float:
+        return self._convergence_params.item()
+
+    @property
+    def stig_2_params(self) -> torch.Tensor:
+        return self._stig_2_params if self.learn_astigmatism else self._stig_2_params.detach()
+
+    def learned_defocus_tensors(self) -> list[torch.Tensor]:
+        tensors = [self._focus_param] if self.learn_defocus else []
+        if self.learn_defocus_scale:
+            tensors.append(self._defocus_scale_params)
+        return tensors
+
+    @torch.no_grad()
+    def clamp_defocus_(self, limit: float = 2.0) -> None:
+        """Keep learned focus values inside [-limit, limit]."""
+        if self.learn_defocus:
+            self._focus_param.clamp_(-limit, limit)
+
+    def get_optimization_parameters(self) -> dict[str, list[torch.Tensor]]:
+        params = {}
+        pose = []
+        if self.learn_shift:
+            pose.append(self.shifts_params)
+        if self.learn_tilt_axis:
+            pose += [self.z1_params, self.z3_params]
+        if pose:
+            params["pose"] = pose
+        if self.learn_defocus:
+            params["defocus"] = [self._focus_param]
+        if self.learn_defocus_scale:
+            params["defocus_scale"] = [self._defocus_scale_params]
+        if self.learn_astigmatism:
+            params["astigmatism"] = [self._stig_2_params]
+        if self.learn_convergence:
+            params["convergence"] = [self._convergence_params]
+        return params
+
+    def _normalize_optimizer_params(self, params):
+        """A single optimizer spec applies to every learned group."""
+        params = super()._normalize_optimizer_params(params)
+        if set(params) == {self.DEFAULT_OPTIMIZER_KEY}:
+            spec = params[self.DEFAULT_OPTIMIZER_KEY]
+            return {key: spec for key in self.get_optimization_parameters()}
+        return params
+
+    # --- Rays ---
+    def forward(self, dummy_input: Any = None):
+        shifts, z1, z3 = super().forward(dummy_input)
+        return shifts, z1, z3, self.z_focus_params, self.stig_2_params
+
+    def get_coords(
+        self, batch: dict[str, torch.Tensor], N: int, num_samples_per_ray: int
+    ) -> torch.Tensor:
+        with torch.autocast(device_type=torch.device(self.device).type, enabled=False):
+            pixel_i = batch["pixel_i"].to(self.device, dtype=torch.float32, non_blocking=True)
+            pixel_j = batch["pixel_j"].to(self.device, dtype=torch.float32, non_blocking=True)
+            phis = batch["phi"].to(self.device, dtype=torch.float32, non_blocking=True)
+            projection_indices = batch["projection_idx"].to(self.device, non_blocking=True)
+            shifts, z1, z3, z_focus, stig_2 = self.forward(None)
+            Nx, Ny = self.tilt_stack.shape[2], self.tilt_stack.shape[1]
+
+            # Sub-rays are straight, so each is set by its points at z = -1 and z = +1.
+            ends = self.create_ray_ends(
+                pixel_i, pixel_j, N, z_focus[projection_indices].float(), stig_2.float()
+            )
+            ends = self.transform_batch_rays(
+                ends,
+                z1=z1.float()[projection_indices],
+                x=phis,
+                z3=z3.float()[projection_indices],
+                shifts=shifts.float()[projection_indices],
+                N=N,
+                sampling_rate=1.0,
+                Nx=Nx,
+                Ny=Ny,
+            ).view(len(pixel_i), 2, self.num_rays, 3)
+            ds = self.ray_ds if self.ray_ds is not None else 2.0 / (num_samples_per_ray - 1)
+            return self.sample_rays_in_box(
+                ends[:, 0].reshape(-1, 3), ends[:, 1].reshape(-1, 3), ds
+            )
+
+    def create_ray_ends(
+        self,
+        pixel_i: torch.Tensor,
+        pixel_j: torch.Tensor,
+        N: int,
+        z_focus: torch.Tensor,
+        stig_2: torch.Tensor,
+    ) -> torch.Tensor:
+        """Sub-ray points at z = -1 and +1 before the pose transform, (batch, 2 * num_rays, 3)."""
+        Nx, Ny = self.tilt_stack.shape[2], self.tilt_stack.shape[1]
+        batch_size = len(pixel_i)
+        x0 = (pixel_j / (Nx - 1)) * 2 - 1
+        y0 = (pixel_i / (Ny - 1)) * 2 - 1
+        z = torch.linspace(-1, 1, 2, device=pixel_i.device)
+        half_extent = (N * self.voxel_size_ang) / 2.0
+        dz_ang = (z[None, :] * half_extent - z_focus[:, None] * half_extent)[:, :, None]
+
+        alpha = self._convergence_params
+        alpha = alpha if self.learn_convergence else alpha.detach()
+        k = self._k_positions * (alpha / self._convergence_init)
+        k_x = k[:, 0][None, None, :]
+        k_y = k[:, 1][None, None, :]
+        r_x = (k_x * (dz_ang + stig_2[0]) + k_y * stig_2[1]) * self.wavelength_ang
+        r_y = (k_y * (dz_ang - stig_2[0]) + k_x * stig_2[1]) * self.wavelength_ang
+
+        x = x0[:, None, None] + r_x / ((Nx * self.voxel_size_ang) / 2.0)
+        y = y0[:, None, None] + r_y / ((Ny * self.voxel_size_ang) / 2.0)
+        z = z[None, :, None].expand(batch_size, 2, self.num_rays)
+        return torch.stack([x, y, z], dim=-1).reshape(batch_size, 2 * self.num_rays, 3)
+
+    def sample_rays_in_box(self, p_minus: torch.Tensor, p_plus: torch.Tensor, ds: float):
+        """
+        Samples of the lines through p_minus and p_plus inside the [-1, 1]^3 box, at the
+        centers of equal steps of about ds. Keeps the step per sample for integrate_rays.
+        """
+        span = p_plus - p_minus
+        directions = span / span.norm(dim=-1, keepdim=True)
+        origins = 0.5 * (p_plus + p_minus)
+        t_enter, t_exit, valid = self._ray_box_intersections(origins, directions)
+        lengths = torch.where(valid, t_exit - t_enter, torch.zeros_like(t_enter))
+
+        n_samples = torch.ceil(lengths.detach() / ds).to(torch.long)
+        n_samples = torch.where(valid, n_samples.clamp(min=1), torch.zeros_like(n_samples))
+        idx = torch.arange(max(int(n_samples.max().item()), 1), device=origins.device)
+        sample_mask = idx[None, :] < n_samples[:, None]
+        steps = lengths / n_samples.clamp(min=1).to(lengths.dtype)
+        t_vals = t_enter[:, None] + (idx[None, :].to(lengths.dtype) + 0.5) * steps[:, None]
+        coords = origins[:, None, :] + t_vals[..., None] * directions[:, None, :]
+
+        self._ray_meta = {
+            "ray_ids": sample_mask.nonzero(as_tuple=False)[:, 0],
+            "steps": steps,
+            "num_subrays": len(origins),
+        }
+        return coords[sample_mask].to(self.device, dtype=torch.float32)
+
+    @staticmethod
+    def _ray_box_intersections(
+        origins: torch.Tensor, directions: torch.Tensor, eps: float = 1.0e-8
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Entry and exit distances of each line into the [-1, 1]^3 box, and whether it hits."""
+        parallel = directions.abs() < eps
+        safe = torch.where(parallel, torch.ones_like(directions), directions)
+        t0, t1 = (-1.0 - origins) / safe, (1.0 - origins) / safe
+        t_lo = torch.where(parallel, torch.full_like(t0, -float("inf")), torch.minimum(t0, t1))
+        t_hi = torch.where(parallel, torch.full_like(t1, float("inf")), torch.maximum(t0, t1))
+        t_enter, t_exit = t_lo.max(dim=1).values, t_hi.min(dim=1).values
+        inside_parallel = ((origins >= -1.0) & (origins <= 1.0)) | ~parallel
+        valid = inside_parallel.all(dim=1) & (t_exit > t_enter)
+        return t_enter, t_exit, valid
+
+    def integrate_rays(
+        self, rays: torch.Tensor, num_samples_per_ray: int, target_values_len: int
+    ) -> torch.Tensor:
+        """Mean over sub-rays of the line integral, from the densities of the last get_coords."""
+        meta, self._ray_meta = self._ray_meta, None
+        if meta is None:
+            raise RuntimeError("integrate_rays needs the get_coords call of the same batch")
+        per_sample = rays.reshape(-1).float() * meta["steps"][meta["ray_ids"]]
+        per_subray = torch.zeros(meta["num_subrays"], device=per_sample.device)
+        per_subray = per_subray.index_add(0, meta["ray_ids"], per_sample)
+        return per_subray.view(target_values_len, self.num_rays).sum(dim=1) / self.num_rays
+
+    def to(self, device: torch.device | str):
+        for name in (
+            "_k_positions",
+            "_z_focus_params",
+            "_defocus_group",
+            "_defocus_offset",
+            "_defocus_base_params",
+            "_defocus_scale_params",
+            "_stig_2_params",
+            "_convergence_init",
+            "_convergence_params",
+        ):
+            tensor = getattr(self, name, None)
+            if tensor is not None:
+                tensor.data = tensor.data.to(device)
+        super().to(device)
+
+
+DatasetModelType = TomographyINRDataset | TomographyPixDataset | TomographyFocalINRDataset

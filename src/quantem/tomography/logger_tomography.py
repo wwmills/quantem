@@ -1,6 +1,7 @@
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from skimage.metrics import structural_similarity
 
 from quantem.core.ml.logger import LoggerBase
 from quantem.tomography.dataset_models import DatasetModelType
@@ -35,6 +36,9 @@ class LoggerTomography(LoggerBase):
         learning_rates: dict[str, float],
         num_samples_per_ray: int,
         val_loss: float | None = None,
+        stig_2: torch.Tensor | None = None,
+        gt_stig: tuple[float, float] | None = None,
+        convergence_angle: float | None = None,
     ):
         self.log_scalar("loss/consistency", consistency_loss, iter)
         self.log_scalar("loss/total", total_loss, iter)
@@ -44,6 +48,14 @@ class LoggerTomography(LoggerBase):
             self.log_scalar(f"learning_rate/{param_name}", float(lr_value), iter)
         if val_loss is not None:
             self.log_scalar("loss/val", val_loss, iter)
+        if stig_2 is not None:
+            for name, value in zip(("x", "y"), stig_2.detach().cpu().tolist()):
+                self.log_scalar(f"astigmatism/A1{name}", value, iter)
+        if convergence_angle is not None:
+            self.log_scalar("convergence_angle_mrad", convergence_angle * 1e3, iter)
+        if gt_stig is not None:
+            for name, value in zip(("x", "y"), gt_stig):
+                self.log_scalar(f"astigmatism/gt_A1{name}", float(value), iter)
 
     def log_iter_images(
         self,
@@ -51,11 +63,15 @@ class LoggerTomography(LoggerBase):
         dataset_model: DatasetModelType,
         iter: int,
         logger_cmap: str = "turbo",
+        gt_z_focus: torch.Tensor | np.ndarray | None = None,
     ):
         with torch.no_grad():
             z1_vals = dataset_model.z1_params.detach().cpu().numpy()
             z3_vals = dataset_model.z3_params.detach().cpu().numpy()
             shifts_vals = dataset_model.shifts_params.detach().cpu().numpy()
+
+        if hasattr(dataset_model, "z_focus_params"):
+            self._log_z_focus(dataset_model, iter, gt_z_focus)
 
         # pred_volume is obj_view, [C, X, Z, Y]
         for channel in range(pred_volume.shape[0]):
@@ -88,3 +104,33 @@ class LoggerTomography(LoggerBase):
         ax.set_ylabel("Pixel")
         self.log_figure("shifts", fig, iter)
         plt.close(fig)
+
+    def _log_z_focus(self, dataset_model, iter: int, gt_z_focus=None):
+        z_focus = dataset_model.z_focus_params.detach().cpu().numpy()
+        fig, ax = plt.subplots()
+        ax.plot(z_focus, label="Learned")
+        if gt_z_focus is not None:
+            gt_z_focus = torch.as_tensor(gt_z_focus).detach().cpu().numpy()
+            ax.plot(gt_z_focus, "--", label="GT")
+            self.log_scalar("z_focus/mse_to_gt", float(np.mean((z_focus - gt_z_focus) ** 2)), iter)
+        ax.legend()
+        ax.set_title("Focus")
+        ax.set_xlabel("Tilt Image")
+        ax.set_ylabel("Focus (normalized)")
+        self.log_figure("z_focus", fig, iter)
+        plt.close(fig)
+        self.log_scalar("z_focus/mean", float(np.mean(z_focus)), iter)
+        self.log_scalar("z_focus/std", float(np.std(z_focus)), iter)
+        if getattr(dataset_model, "defocus_model", None) == "fixed_offsets":
+            self.log_scalar("z_focus/offset_scale", dataset_model.defocus_scale.item(), iter)
+
+    def log_ssim(self, pred_volume: np.ndarray, gt_volume: torch.Tensor | np.ndarray, iter: int):
+        """Mean SSIM over first-axis slices; gt_volume has the shape of pred_volume[0]."""
+        pred = np.asarray(pred_volume[0], dtype=np.float64)
+        gt = torch.as_tensor(gt_volume).detach().cpu().numpy().astype(np.float64)
+        if gt.shape != pred.shape:
+            raise ValueError(f"gt_volume shape {gt.shape} != prediction shape {pred.shape}")
+        pred = (pred - pred.min()) / (pred.max() - pred.min() + 1e-8)
+        gt = (gt - gt.min()) / (gt.max() - gt.min() + 1e-8)
+        ssim = [structural_similarity(g, p, data_range=1.0) for g, p in zip(gt, pred)]
+        self.log_scalar("metrics/ssim", float(np.mean(ssim)), iter)
