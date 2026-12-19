@@ -47,6 +47,10 @@ def test_cpu_inr_reconstruct_reduces_loss():
     assert view.shape == (1, n, n, n)
     assert np.isfinite(view).all()
 
+    # A new batch size rebuilds the dataloader.
+    tomo.reconstruct(num_iter=1, num_workers=0, batch_size=32, learn_pose=True)
+    assert tomo.dataloader.batch_size == 32
+
     # The WINNER noise comes from its own seeded generator, not the global torch RNG.
     noise = []
     for seed in (0, 1):

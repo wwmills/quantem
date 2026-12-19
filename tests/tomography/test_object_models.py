@@ -258,12 +258,15 @@ class TestObjectTensorDecompTV:
         pred = torch.tensor([-2.0, 0.0, 3.0], device=torch_device)
         assert torch.all(obj.apply_hard_constraints(pred) >= 0.0)
 
-    def test_plane_tv_loss_nonneg_scalar(self, torch_device):
+    def test_plane_tv_applies_without_volume_tv(self, torch_device):
         obj = self._obj(torch_device)
+        obj.constraints.tv_vol = 0.0
         obj.constraints.tv_plane = 0.1
-        loss = obj._get_plane_tv_loss()
-        assert loss.ndim == 0
-        assert float(loss.detach()) >= 0.0
+        coords = torch.rand(64, 3, device=torch_device) * 2 - 1
+        ctx = ReconstructionContext(coords=coords, pred=torch.rand(64, device=torch_device))
+        loss = obj.apply_soft_constraints(ctx)
+        assert float(loss.detach()) > 0.0
+        assert torch.isclose(loss, obj._get_plane_tv_loss())
 
     def test_volume_tv_loss_scalar(self, torch_device):
         obj = self._obj(torch_device)

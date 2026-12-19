@@ -97,6 +97,11 @@ class Tomography(TomographyOpt, TomographyBase):
         self.obj_model.to(self.device)
 
         # Saving batch size, num workers, and val fraction for reloading
+        dataloader_changed = (batch_size, num_workers, val_fraction) != (
+            getattr(self, "batch_size", None),
+            getattr(self, "num_workers", None),
+            getattr(self, "val_fraction", None),
+        )
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.val_fraction = val_fraction
@@ -133,7 +138,7 @@ class Tomography(TomographyOpt, TomographyBase):
 
             self.dset.constraints = dset_constraints
         # Setting up DDP
-        if not hasattr(self, "dataloader") or reset_dset is not None:
+        if not hasattr(self, "dataloader") or reset_dset is not None or dataloader_changed:
             if reset_dset is not None:
                 print("Resetting Dataloader")
                 print("Putting in params from previous dataset.")

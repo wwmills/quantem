@@ -881,7 +881,7 @@ class ObjectINR(ObjectConstraints, DDPMixin):
         if self.world_size == 1:
             self._model = self._model.to(device)
         elif not isinstance(self._model, torch.nn.parallel.DistributedDataParallel):
-            self.distribute_model(self._model)
+            self._model = self.distribute_model(self._model)
         self.reconnect_optimizer_to_parameters()
 
 
@@ -937,7 +937,7 @@ class ObjectTensorDecomp(ObjectINR):
         soft_loss = torch.tensor(
             0.0, device=ctx.pred.device if ctx.pred is not None else self.device
         )
-        if self.constraints.tv_vol > 0:
+        if self.constraints.tv_vol > 0 or self.constraints.tv_plane > 0:
             assert ctx.coords is not None, "Coordinates must be provided for TV loss"
             assert ctx.pred is not None, "Prediction must be provided for TV loss"
             soft_loss += self.get_tv_loss(ctx)
@@ -963,18 +963,20 @@ class ObjectTensorDecomp(ObjectINR):
         assert ctx.coords is not None, "Coordinates must be provided for TV loss"
         assert ctx.pred is not None, "Prediction must be provided for TV loss"
         tv_loss = torch.tensor(0.0, device=ctx.pred.device)
-        tv_loss += self._get_plane_tv_loss()
-        tv_loss += self.get_volume_tv_loss(ctx.coords)
+        if self.constraints.tv_plane > 0:
+            tv_loss += self._get_plane_tv_loss()
+        if self.constraints.tv_vol > 0:
+            tv_loss += self.get_volume_tv_loss(ctx.coords)
         return tv_loss
 
     def _get_plane_tv_loss(self) -> torch.Tensor:
         """
         Gets the total-variation across the planes.
         """
-        is_tilted = self.model.tilted
+        model = _unwrap(self.model)  # DDP does not proxy .tilted / .T
+        is_tilted = model.tilted
         per_level = []
 
-        model = _unwrap(self.model)
         for p in model.grids:
             # p: (3*T, C, H, W) for TILTED, (3, C, H, W) for KPlanes
             dh = (p[:, :, 1:, :] - p[:, :, :-1, :]).pow(2).mean(dim=(1, 2, 3))
@@ -982,7 +984,7 @@ class ObjectTensorDecomp(ObjectINR):
             per_plane = dh + dw  # (3*T,) or (3,)
 
             if is_tilted:
-                T = self.model.T
+                T = model.T
                 per_rotation = per_plane.view(T, 3).sum(dim=1)  # sum 3 planes per rotation
                 level_tv = per_rotation.mean()  # avg across rotations
             else:
