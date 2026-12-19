@@ -182,14 +182,15 @@ class TestINRRayMath:
         assert torch.allclose(out, torch.full((B,), S * step))
 
     def test_getitem_index_mapping(self):
-        # n=4 -> H*W=16 per projection. idx=21 -> projection 1, remaining 5 -> i=1, j=1.
-        stack = _stack(nang=3, n=4)
+        # Non-square 3 x 5 images. idx=22 -> projection 1, remaining 7 -> i=1, j=2.
+        stack = (np.random.default_rng(0).random((3, 3, 5)) * 10).astype(np.float32)
         d = TomographyINRDataset.from_data(stack, np.linspace(-60, 60, 3, dtype="f4"))
-        item = d[21]
+        assert len(d) == 3 * 3 * 5
+        item = d[22]
         assert int(item["projection_idx"]) == 1
         assert int(item["pixel_i"]) == 1
-        assert int(item["pixel_j"]) == 1
-        assert torch.isclose(item["target_value"], d.tilt_stack[1, 1, 1])
+        assert int(item["pixel_j"]) == 2
+        assert torch.isclose(item["target_value"], d.tilt_stack[1, 1, 2])
 
     def test_save_load_parameters_roundtrip(self, tmp_path):
         angles = np.linspace(-60, 60, 5, dtype="f4")

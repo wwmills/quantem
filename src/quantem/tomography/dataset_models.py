@@ -525,9 +525,11 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
             )
             phis = batch["phi"].to(self.device, dtype=torch.float32, non_blocking=True)
             projection_indices = batch["projection_idx"].to(self.device, non_blocking=True)
+            Nx_img = self.tilt_stack.shape[2]
+            Ny_img = self.tilt_stack.shape[1]
             with torch.no_grad():
                 batch_ray_coords = self.create_batch_rays(
-                    pixel_i, pixel_j, N, num_samples_per_ray
+                    pixel_i, pixel_j, N, num_samples_per_ray, Nx=Nx_img, Ny=Ny_img
                 )
 
             shifts, z1_params, z3_params = self.forward(None)
@@ -543,16 +545,26 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
                 shifts=batch_shifts,
                 N=N,
                 sampling_rate=1.0,
+                Nx=Nx_img,
+                Ny=Ny_img,
             )
             return transformed_rays.reshape(-1, 3)
 
     @staticmethod
     def create_batch_rays(
-        pixel_i: torch.Tensor, pixel_j: torch.Tensor, N: int, num_samples_per_ray: int
+        pixel_i: torch.Tensor,
+        pixel_j: torch.Tensor,
+        N: int,
+        num_samples_per_ray: int,
+        Nx: int | None = None,
+        Ny: int | None = None,
     ) -> torch.Tensor:
+        # Lateral positions are normalized by the image's own size; N only sets depth.
+        Nx = N if Nx is None else Nx
+        Ny = N if Ny is None else Ny
         batch_size = len(pixel_i)
-        x_coords = (pixel_j / (N - 1)) * 2 - 1
-        y_coords = (pixel_i / (N - 1)) * 2 - 1
+        x_coords = (pixel_j / (Nx - 1)) * 2 - 1
+        y_coords = (pixel_i / (Ny - 1)) * 2 - 1
         z_coords = torch.linspace(
             -1, 1, num_samples_per_ray, device=pixel_i.device, dtype=torch.float32
         )
@@ -580,9 +592,13 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         shifts: torch.Tensor,
         N: int,
         sampling_rate: float,
+        Nx: int | None = None,
+        Ny: int | None = None,
     ) -> torch.Tensor:
-        shift_x_norm = (shifts[:, 0:1] * sampling_rate * 2) / (N - 1)
-        shift_y_norm = (shifts[:, 1:2] * sampling_rate * 2) / (N - 1)
+        Nx = N if Nx is None else Nx
+        Ny = N if Ny is None else Ny
+        shift_x_norm = (shifts[:, 0:1] * sampling_rate * 2) / (Nx - 1)
+        shift_y_norm = (shifts[:, 1:2] * sampling_rate * 2) / (Ny - 1)
 
         rays_x = rays[:, :, 0] - shift_x_norm
         rays_y = rays[:, :, 1] - shift_y_norm
@@ -644,8 +660,8 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         projection_idx = actual_idx // (self.tilt_stack.shape[1] * self.tilt_stack.shape[2])
         remaining = actual_idx % (self.tilt_stack.shape[1] * self.tilt_stack.shape[2])
 
-        pixel_i = remaining // self.tilt_stack.shape[1]
-        pixel_j = remaining % self.tilt_stack.shape[1]
+        pixel_i = remaining // self.tilt_stack.shape[2]
+        pixel_j = remaining % self.tilt_stack.shape[2]
 
         return {
             "projection_idx": torch.tensor(projection_idx),
@@ -661,8 +677,7 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         """
         Returns the number of pixels in the tilt stack.
         """
-        N = max(self.tilt_stack.shape)
-        return self.tilt_stack.shape[0] * N * N
+        return self.tilt_stack.shape[0] * self.tilt_stack.shape[1] * self.tilt_stack.shape[2]
 
     def to(self, device: torch.device | str):
         self._pose_to(device)

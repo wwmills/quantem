@@ -669,9 +669,8 @@ class ObjectINR(ObjectConstraints, DDPMixin):
 
         if all_densities.dim() > 1:
             all_densities = all_densities.squeeze(-1)
-        valid_mask = (
-            (coords[:, 0] >= -1) & (coords[:, 0] <= 1) & (coords[:, 1] >= -1) & (coords[:, 1] <= 1)
-        ).float()
+        # Zero samples outside the [-1, 1]^3 box, z included.
+        valid_mask = (coords.abs() <= 1).all(dim=-1).float()
 
         if all_densities.dim() > 1:
             valid_mask = valid_mask.unsqueeze(-1)
@@ -782,15 +781,23 @@ class ObjectINR(ObjectConstraints, DDPMixin):
             self._pretrain_lrs.append(optimizer.param_groups[0]["lr"])
 
     def create_volume(self, return_vol: bool = False):
-        N = max(self._shape)
+        Nx, Ny, Nz = self._shape
         with torch.no_grad():
-            coords_1d = torch.linspace(-1, 1, N)
-            x, y, z = torch.meshgrid(coords_1d, coords_1d, coords_1d, indexing="ij")
+            x, y, z = torch.meshgrid(
+                torch.linspace(-1, 1, Nx),
+                torch.linspace(-1, 1, Ny),
+                torch.linspace(-1, 1, Nz),
+                indexing="ij",
+            )
             inputs = torch.stack([x, y, z], dim=-1).reshape(-1, 3)
-            model = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+            model = (
+                self.model.module
+                if isinstance(self.model, (nn.DataParallel, nn.parallel.DistributedDataParallel))
+                else self.model
+            )
 
-            inference_batch_size = 5 * N * N
-            total_samples = N**3
+            inference_batch_size = 5 * Ny * Nz
+            total_samples = Nx * Ny * Nz
             samples_per_gpu = total_samples // self.world_size
             remainder = total_samples % self.world_size
 
@@ -858,9 +865,9 @@ class ObjectINR(ObjectConstraints, DDPMixin):
                 for rank, size in enumerate(all_sizes):
                     trimmed_outputs.append(gathered_outputs[rank][: size.item(), :])
 
-                pred_full = torch.cat(trimmed_outputs, dim=0).T.reshape(C, N, N, N).float()
+                pred_full = torch.cat(trimmed_outputs, dim=0).T.reshape(C, Nx, Ny, Nz).float()
             else:
-                pred_full = outputs.T.reshape(C, N, N, N).float()
+                pred_full = outputs.T.reshape(C, Nx, Ny, Nz).float()
 
             if return_vol:
                 return pred_full.detach().cpu()

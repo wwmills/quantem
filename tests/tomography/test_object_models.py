@@ -205,10 +205,13 @@ class TestObjectINRBehaviour:
 
     def test_forward_masks_out_of_range(self, torch_device):
         obj = self._obj(torch_device)
-        coords = torch.tensor([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], device=torch_device)
+        coords = torch.tensor(
+            [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 5.0]], device=torch_device
+        )
         out = obj.forward(coords)
-        assert out.shape[0] == 2
-        assert float(out[1].detach()) == 0.0  # x=5 is outside [-1, 1] -> masked to zero
+        assert out.shape[0] == 3
+        assert float(out[1].detach()) == 0.0, "x outside [-1, 1]"
+        assert float(out[2].detach()) == 0.0, "z outside [-1, 1]"
 
     def test_apply_hard_constraints_positivity(self, torch_device):
         obj = self._obj(torch_device)
@@ -217,16 +220,16 @@ class TestObjectINRBehaviour:
         assert torch.all(obj.apply_hard_constraints(pred) >= 0.0)
 
     def test_create_volume_keeps_channels_apart(self, torch_device):
-        """The (N^3, C) model outputs land as [C, X, Y, Z] for C > 1."""
+        """The (Nx * Ny * Nz, C) model outputs land as [C, X, Y, Z], also for non-cubic shapes."""
 
         class TwoChannels(torch.nn.Module):
             def forward(self, coords):
                 return torch.stack((coords[:, 0] + 2, coords[:, 1] + 4), dim=-1)
 
-        n = 6
-        obj = ObjectINR.from_model(TwoChannels(), shape=(n, n, n), device=torch_device)
+        shape = (6, 5, 4)
+        obj = ObjectINR.from_model(TwoChannels(), shape=shape, device=torch_device)
         vol = obj.create_volume(return_vol=True)
-        x, y, _ = torch.meshgrid(*(torch.linspace(-1, 1, n),) * 3, indexing="ij")
+        x, y, _ = torch.meshgrid(*(torch.linspace(-1, 1, n) for n in shape), indexing="ij")
         assert torch.allclose(vol, torch.stack((x + 2, y + 4)), atol=1e-6)
 
     def test_get_tv_loss_scalar(self, torch_device):
