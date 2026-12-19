@@ -3,6 +3,7 @@ Tensor Decomposition Methods for INR-based reconstructions
 """
 
 import itertools
+import os
 from typing import Callable, Literal, Sequence
 
 # import tinycudann as tcnn
@@ -319,6 +320,26 @@ def _rotate_tilted_points_fp32(
         return torch.einsum("tij,bj->tbi", rotation_matrices.float(), pts.float())
 
 
+_CUDA_FUSE = None
+
+
+def cuda_fuse_kernel():
+    """quantem-cuda's fused TILTED interpolation, or None if unavailable.
+
+    Set QUANTEM_CUDA_FUSE=0 to disable it.
+    """
+    global _CUDA_FUSE
+    if os.environ.get("QUANTEM_CUDA_FUSE", "1") == "0":
+        return None
+    if _CUDA_FUSE is None:
+        try:
+            from quantem.cuda.core.ml import kplanes_tilted_fuse
+        except ImportError:
+            kplanes_tilted_fuse = False
+        _CUDA_FUSE = kplanes_tilted_fuse
+    return _CUDA_FUSE or None
+
+
 def interpolate_ms_features_tilted(
     pts: torch.Tensor,  # (B, 3)
     ms_grids: nn.ParameterList,  # each grid: (3*T, C, H, W)
@@ -330,6 +351,11 @@ def interpolate_ms_features_tilted(
     """
     T = rotation_matrices.shape[0]
     B = pts.shape[0]
+
+    fuse = cuda_fuse_kernel()
+    if fuse is not None and pts.is_cuda and pts.dtype == torch.float32:
+        pts_c, rot_c = pts.contiguous(), rotation_matrices.contiguous()
+        return torch.cat([fuse(pts_c, rot_c, g) for g in ms_grids], dim=-1)
 
     # (T, B, 3)  — rotate all points by all rotations at once
     rotated = _rotate_tilted_points_fp32(pts, rotation_matrices)
